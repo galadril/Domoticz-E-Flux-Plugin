@@ -1,5 +1,5 @@
 """
-<plugin key="Domoticz-E-Flux-Plugin" name="Domoticz E-Flux Plugin" author="Mark Heinis" version="0.0.1" wikilink="http://www.domoticz.com/wiki/plugins/plugin.html" externallink="https://github.com/galadril/Domoticz-E-Flux-Plugin">
+<plugin key="Domoticz-E-Flux-Plugin" name="Domoticz E-Flux Plugin" author="Mark Heinis" version="0.0.2" wikilink="http://www.domoticz.com/wiki/plugins/plugin.html" externallink="https://github.com/galadril/Domoticz-E-Flux-Plugin">
     <description>
         Plugin for retrieving and updating EV Charger data from E-Flux backoffice.
     </description>
@@ -23,12 +23,25 @@
 
 import Domoticz
 import requests
+import uuid
 
 class EFluxPlugin:
     def __init__(self):
         self.token = ""
-        self.api_url = "http://api.e-flux.nl"
+        self.api_url = "https://api.e-flux.nl"
         self.debug_level = None
+        self.device_id = str(uuid.uuid4())
+
+    def _default_headers(self):
+        return {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Origin': 'https://dashboard.e-flux.io',
+            'Referer': 'https://dashboard.e-flux.io/',
+            'X-Source': 'dashboard',
+            'X-Device-Id': self.device_id
+        }
 
     def onStart(self):
         if Parameters["Mode6"] == "":
@@ -60,23 +73,48 @@ class EFluxPlugin:
             "email": username,
             "password": password
         }
-        headers = {
-            'Content-Type': 'application/json'
-        }
-                
+        headers = self._default_headers()
+
         try:
-            response = requests.post(login_url, headers=headers, json=payload)
+            response = requests.post(login_url, headers=headers, json=payload, timeout=10)
             response.raise_for_status()
-            
+
             data = response.json()
-            if 'token' in data.get('data', {}):
-                self.token = data['data']['token']
-                Domoticz.Log(f"Login successful. Token: {self.token}")
+            result = data.get('data', {})
+            if 'token' in result:
+                self.token = result['token']
+                Domoticz.Log(f"Login successful")
                 self.updateDevice()
+            elif 'mfaEnrolment' in result:
+                Domoticz.Debug("MFA enrolment requested, attempting to skip...")
+                self.skipMfaEnrolment(result['mfaEnrolment'].get('enrolId'), headers)
             else:
                 Domoticz.Error("Login failed: Token not received")
         except requests.RequestException as e:
             Domoticz.Error(f"Login request failed: {str(e)}")
+
+    def skipMfaEnrolment(self, enrol_id, headers):
+        if not enrol_id:
+            Domoticz.Error("MFA enrolment skip failed: enrolId missing")
+            return
+
+        skip_url = f'{self.api_url}/1/auth/mfa/enrol/skip'
+        payload = {"enrolId": enrol_id}
+
+        try:
+            response = requests.post(skip_url, headers=headers, json=payload, timeout=10)
+            response.raise_for_status()
+
+            data = response.json()
+            result = data.get('data', {})
+            if 'token' in result:
+                self.token = result['token']
+                Domoticz.Log(f"Login successful after skipping MFA enrolment")
+                self.updateDevice()
+            else:
+                Domoticz.Error("MFA enrolment skip failed: Token not received")
+        except requests.RequestException as e:
+            Domoticz.Error(f"MFA enrolment skip request failed: {str(e)}")
 
     def onStop(self):
         Domoticz.Debug("E-Flux Plugin stopped")
@@ -95,10 +133,8 @@ class EFluxPlugin:
             return
 
         sessions_url = f'{self.api_url}/2/sessions/cpo/mine/fast'
-        headers = {
-            'Authorization': f'Bearer {self.token}',
-            'Content-Type': 'application/json'
-        }
+        headers = self._default_headers()
+        headers['Authorization'] = f'Bearer {self.token}'
         payload = {
             "limit": 100,
             "sort": {"order": "desc", "field": "createdAt"},
@@ -106,7 +142,7 @@ class EFluxPlugin:
         }
 
         try:
-            response = requests.post(sessions_url, headers=headers, json=payload)
+            response = requests.post(sessions_url, headers=headers, json=payload, timeout=10)
             
             # Token is invalid or expired
             if response.status_code == 401:
